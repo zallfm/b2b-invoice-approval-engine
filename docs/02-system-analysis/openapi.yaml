@@ -1,0 +1,2554 @@
+openapi: "3.1.0"
+info:
+  title: B2B Invoice Reconciliation & Multi-Level Approval Engine API
+  version: "2.0.0"
+  summary: Commercial MVP API for multi-tenant B2B 3-way matching, receiving, vendor governance, approval routing, and ERP payouts
+  description: |
+    Multi-tenant B2B invoice reconciliation control plane built with Clean Architecture on Fastify v5,
+    PostgreSQL 16 Row-Level Security (`FORCE ROW LEVEL SECURITY`), integer-cent arithmetic (`BIGINT`),
+    SHA-256 payload-fingerprinted idempotency, binary invoice attachments, and an append-only audit ledger.
+
+    ### Authentication & Tenant Isolation
+
+    - **Discover or Provision Workspaces** — Call `GET /api/v1/tenants` to list organizations or `POST /api/v1/tenants` to provision a new isolated workspace.
+
+    - **Authenticate** — Call `POST /api/v1/auth/login` with email and password (or `POST /api/v1/auth/mock-token` when demo switching is enabled) to receive an HS256 JWT.
+
+    - **Send Required Headers** — Include both the Authorization Bearer token and the X-Tenant-ID UUID header on every protected request.
+
+    - **Enforce Database RLS** — Middleware verifies that the JWT tenantId claim matches X-Tenant-ID, and every transaction executes `SET LOCAL app.current_tenant_id`.
+  contact:
+    name: Platform Engineering
+    email: platform@invoice-recon.local
+  license:
+    name: MIT
+
+servers:
+  - url: http://localhost:3000
+    description: Local Fastify / Docker Compose server
+
+tags:
+  - name: Health
+    description: Service readiness and database liveness probes
+  - name: Tenants & Auth
+    description: Workspace provisioning, scrypt login, session introspection, and demo role tokens
+  - name: Admin & Policies
+    description: Tenant reconciliation tolerances, approval thresholds, user management, and outbound webhooks
+  - name: Vendors
+    description: Vendor master directory and active/blocked risk controls
+  - name: Purchase Orders & Receiving
+    description: Purchase orders, goods receipt notes (GRNs), and cumulative billable quantity tracking
+  - name: Invoices & Attachments
+    description: Idempotent invoice submission, 3-way reconciliation, re-match, aging, and PDF/image attachments
+  - name: Approvals & Payouts
+    description: Multi-level state transitions, RFC-4180 CSV payment batch export, and payment settlement
+  - name: Audit Trail
+    description: Append-only chronological compliance ledger (JSON and CSV)
+
+paths:
+  /health:
+    get:
+      tags:
+        - Health
+      summary: Service health check
+      description: Returns API liveness and PostgreSQL connectivity status.
+      operationId: getHealth
+      responses:
+        "200":
+          description: Service is healthy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+              example:
+                status: ok
+                database: ok
+                timestamp: "2026-12-08T12:00:00.000Z"
+
+  /api/v1/tenants:
+    get:
+      tags:
+        - Tenants & Auth
+      summary: List available tenant workspaces
+      description: Public discovery endpoint returning seeded and provisioned tenant organizations.
+      operationId: listTenants
+      responses:
+        "200":
+          description: List of tenant workspaces
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Tenant"
+              example:
+                data:
+                  - id: "11111111-1111-4111-8111-111111111111"
+                    slug: acme-mfg
+                    name: Acme Manufacturing Corp
+                    createdAt: "2026-12-01T09:00:00.000Z"
+                  - id: "22222222-2222-4222-8222-222222222222"
+                    slug: globex-logistics
+                    name: Globex Logistics Group
+                    createdAt: "2026-12-01T09:00:00.000Z"
+
+    post:
+      tags:
+        - Tenants & Auth
+      summary: Provision a new tenant workspace
+      description: Creates an isolated tenant workspace, default policy thresholds, and initial `TENANT_ADMIN` user.
+      operationId: createTenant
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateTenantRequest"
+            example:
+              slug: summit-metals
+              name: Summit Precision Metals Inc.
+              adminEmail: admin@summit-metals.com
+              adminName: Elena Rostova
+              adminPassword: StrongPassword123!
+      responses:
+        "201":
+          description: Workspace provisioned
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: "#/components/schemas/ProvisionedTenantResponse"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/auth/login:
+    post:
+      tags:
+        - Tenants & Auth
+      summary: Authenticate with email and password
+      description: Verifies user credentials against scrypt password hashes within the requested tenant and returns an HS256 JWT.
+      operationId: loginWithPassword
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoginRequest"
+            example:
+              tenantId: "11111111-1111-4111-8111-111111111111"
+              email: finance_l1@acme-mfg.com
+              password: DemoPass123!
+      responses:
+        "200":
+          description: Authenticated session token issued
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthTokenResponse"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+
+  /api/v1/auth/mock-token:
+    post:
+      tags:
+        - Tenants & Auth
+      summary: Issue a development persona HS256 JWT
+      description: Generates a signed HS256 JWT for the requested tenant and role when `ENABLE_DEMO_AUTH` is enabled.
+      operationId: createMockToken
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MockTokenRequest"
+            example:
+              tenantId: "11111111-1111-4111-8111-111111111111"
+              role: SUBMITTER
+      responses:
+        "200":
+          description: Signed JWT issued
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthTokenResponse"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
+  /api/v1/auth/me:
+    get:
+      tags:
+        - Tenants & Auth
+      summary: Get authenticated user profile
+      description: Returns the current JWT identity and tenant role context.
+      operationId: getAuthMe
+      security:
+        - BearerAuth: []
+          TenantHeader: []
+      parameters:
+        - $ref: "#/components/parameters/TenantIdHeader"
+      responses:
+        "200":
+          description: Current authenticated user
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [user]
+                properties:
+                  user:
+                    $ref: "#/components/schemas/AuthUser"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+
+  /api/v1/policies:
+    get:
+      tags:
+        - Admin & Policies
+      summary: Get tenant reconciliation and approval policy
+      description: Returns 3-way match tolerances and multi-level approval thresholds for the active tenant.
+      operationId: getTenantPolicy
+      security:
+        - BearerAuth: []
+          TenantHeader: []
+      parameters:
+        - $ref: "#/components/parameters/TenantIdHeader"
+      responses:
+        "200":
+          description: Active tenant policy
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: "#/components/schemas/TenantPolicy"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+
+    put:
+      tags:
+        - Admin & Policies
+      summary: Update tenant reconciliation and approval policy
+      description: Updates tolerance thresholds and approval limits (`l2MaxCents > l1MaxCents`). Restricted to `CFO` and `TENANT_ADMIN` roles.
+      operationId: updateTenantPolicy
+      security:
+        - BearerAuth: []
+          TenantHeader: []
+      parameters:
+        - $ref: "#/components/parameters/TenantIdHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdatePolicyRequest"
+            example:
+              priceToleranceBps: 200
+              qtyToleranceBps: 0
+              amountToleranceCents: 5000
+              l1MaxCents: 500000
+              l2MaxCents: 2500000
+      responses:
+        "200":
+          description: Policy updated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: "#/components/schemas/TenantPolicy"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+
+  /api/v1/users:
+    get:
+      tags:
+        - Admin & Policies
+      summary: List workspace users
+      description: Lists all users scoped to the active tenant (`TENANT_ADMIN` or finance leadership).
+      operationId: listUsers
+      security:
+        - BearerAuth: []
+          TenantHeader: []
+      parameters:
+        - $ref: "#/components/parameters/TenantIdHeader"
+      responses:
+        "200":
+          description: Tenant users
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/User"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+
+    post:
+      tags:
+        - Admin & Policies
+      summary: Create workspace user (TENANT_ADMIN only)
+      description: Provisions a new user with an scrypt-hashed password and assigned RBAC role.
+      operationId: createUser
+      security:
+        - BearerAuth: []
+          TenantHeader: []
+      parameters:
+        - $ref: "#/components/parameters/TenantIdHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateUserRequest"
+      responses:
+        "201":
+          description: User created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: "#/components/schemas/User"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/users/{id}:
+    patch:
+      tags:
+        - Admin & Policies
+      summary: Update workspace user role or status (TENANT_ADMIN only)
+      description: Updates user name, role, or `isActive` flag while preventing admins from self-demoting or self-deactivating.
+      operationId: updateUser
+      security:
+        - BearerAuth: []
+          TenantHeader: []
+      parameters:
+        - $ref: "#/components/parameters/TenantIdHeader"
+        - $ref: "#/components/parameters/ResourceIdPath"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateUserRequest"
+      responses:
+        "200":
+          description: User updated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: "#/components/schemas/User"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/vendors:
+    get:
+      tags:
+        - Vendors
+      summary: List tenant vendor master records
+      description: Returns approved and blocked supplier records for the active tenant.
+      operationId: listVendors
+      security:
+        - BearerAuth: []
+          TenantHeader: []
+      parameters:
+        - $ref: "#/components/parameters/TenantIdHeader"
+      responses:
+        "200":
+          description: Vendor list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Vendor"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+
+    post:
+      tags:
+        - Vendors
+      summary: Create vendor master record
+      description: Registers a supplier with tax ID, net payment terms, and bank last-4 digits.
+      operationId: createVendor
+      security:
+        - BearerAuth: []
+          TenantHeader: []
+      parameters:
+        - $ref: "#/components/parameters/TenantIdHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateVendorRequest"
+      responses:
+        "201":
+          description: Vendor created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: "#/components/schemas/Vendor"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/vendors/{id}:
+    patch:
+      tags:
+        - Vendors
+      summary: Update or block/unblock a vendor
+      description: Updates supplier metadata or toggles `status` between `ACTIVE` and `BLOCKED`. Blocked vendors cannot receive new POs or invoices.
+      operationId: updateVendor
+      security:
+        - BearerAuth: []
+          TenantHeader: []
+      parameters:
+        - $ref: "#/components/parameters/TenantIdHeader"
+        - $ref: "#/components/parameters/ResourceIdPath"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateVendorRequest"
+      responses:
+        "200":
+          description: Vendor updated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: "#/components/schemas/Vendor"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
+  /api/v1/purchase-orders:
+    get:
+      tags:
+        - Purchase Orders & Receiving
+      summary: List tenant purchase orders with receipt and cumulative invoiced quantities
+      description: Returns purchase orders along with ordered, received, already-invoiced, and remaining billable quantities per SKU.
+      operationId: listPurchaseOrders
+      security:
+        - BearerAuth: []
+          TenantHeader: []
+      parameters:
+        - $ref: "#/components/parameters/TenantIdHeader"
+      responses:
+        "200":
+          description: Tenant purchase orders
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/PurchaseOrder"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+
+    post:
+      tags:
+        - Purchase Orders & Receiving
+      summary: Create a purchase order
+      description: Creates a tenant purchase order linked to an `ACTIVE` vendor (`409`/`400` if vendor is `BLOCKED`).
+      operationId: createPurchaseOrder
+      security:
+        - BearerAuth: []
+          TenantHeader: []
+      parameters:
+        - $ref: "#/components/parameters/TenantIdHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreatePurchaseOrderRequest"
+      responses:
+        "201":
+          description: Purchase order created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: "#/components/schemas/PurchaseOrderDetail"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/purchase-orders/{id}:
+    get:
+      tags:
+        - Purchase Orders & Receiving
+      summary: Get purchase order detail and goods receipts
+      description: Returns a single tenant-scoped purchase order including line items and individual goods receipts.
+      operationId: getPurchaseOrder
+      security:
+        - BearerAuth: []
+          TenantHeader: []
+      parameters:
+        - $ref: "#/components/parameters/TenantIdHeader"
+        - $ref: "#/components/parameters/ResourceIdPath"
+      responses:
+        "200":
+          description: Purchase order details
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: "#/components/schemas/PurchaseOrderDetail"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
+  /api/v1/purchase-orders/{id}/goods-receipts:
+    post:
+      tags:
+        - Purchase Orders & Receiving
+      summary: Record a goods receipt note (GRN) for a purchase order
+      description: Records received quantities (`WAREHOUSE`, `TENANT_ADMIN`, or authorized receiving role), updates PO status (`PARTIALLY_RECEIVED` / `RECEIVED`), and logs an audit entry.
+      operationId: createGoodsReceipt
+      security:
+        - BearerAuth: []
+          TenantHeader: []
+      parameters:
+        - $ref: "#/components/parameters/TenantIdHeader"
+        - $ref: "#/components/parameters/ResourceIdPath"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateGoodsReceiptRequest"
+      responses:
+        "201":
+          description: Goods receipt recorded and updated PO returned
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: "#/components/schemas/PurchaseOrderDetail"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/invoices:
+    post:
+      tags:
+        - Invoices & Attachments
+      summary: Submit an invoice for 3-way reconciliation (SUBMITTER only)
+      description: |
+        Creates an invoice inside a single RLS-scoped PostgreSQL transaction:
+
+        1. Validates the `Idempotency-Key` header (8-128 chars) and SHA-256 canonical body fingerprint. Exact replay returns `201` with `Idempotent-Replayed: true`; modified payload returns `409 Conflict`.
+
+        2. Blocks submissions against `BLOCKED` vendors and runs 9 deterministic 3-way, cumulative multi-invoice (`OVER_INVOICED_CUMULATIVE`), and duplicate-detection (`DUPLICATE_SUSPECTED`) checks.
+
+        3. Optionally validates magic bytes and persists an inline PDF/PNG/JPEG attachment (`<= 5 MB`).
+
+        4. Routes `MATCHED` invoices to `PENDING_APPROVAL` or places `VARIANCE_DETECTED` invoices on `DISCREPANCY_HOLD`, appending `audit_logs` and firing outbound webhooks.
+      operationId: createInvoice
+      security:
+        - BearerAuth: []
+          TenantHeader: []
+      parameters:
+        - $ref: "#/components/parameters/TenantIdHeader"
+        - $ref: "#/components/parameters/IdempotencyKeyHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateInvoiceRequest"
+            example:
+              purchaseOrderId: "11111111-aaaa-4111-8111-000000000005"
+              invoiceNumber: INV-ACME-2026-9901
+              vendorName: Precision Fasteners Inc.
+              currency: USD
+              invoiceDate: "2026-12-08"
+              dueDate: "2027-01-07"
+              lines:
+                - sku: NUT-M12-SS
+                  description: Stainless Steel Hex Nut M12 (Box/100)
+                  invoicedQty: 50
+                  unitPriceCents: 4000
+      responses:
+        "201":
+          description: Invoice reconciled and persisted (or replayed idempotently)
+          headers:
+            Idempotent-Replayed:
+              description: Present and set to `"true"` when served from the idempotency cache.
+              required: false
+              schema:
+                type: string
+                enum: ["true"]
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: "#/components/schemas/InvoiceDetail"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+    get:
+      tags:
+        - Invoices & Attachments
+      summary: Search, sort, paginate invoices and fetch KPI summary
+      description: Supports status, 3-way match status, keyword search (`q`), overdue filter, sorting, and pagination alongside live KPI aggregates.
+      operationId: listInvoices
+      security:
+        - BearerAuth: []
+          TenantHeader: []
+      parameters:
+        - $ref: "#/components/parameters/TenantIdHeader"
+        - name: status
+          in: query
+          required: false
+          schema:
+            $ref: "#/components/schemas/InvoiceStatus"
+        - name: matchStatus
+          in: query
+          required: false
+          schema:
+            $ref: "#/components/schemas/MatchStatus"
+        - name: q
+          in: query
+          required: false
+          description: Case-insensitive search across invoice number, vendor name, or PO number
+          schema:
+            type: string
+        - name: overdueOnly
+          in: query
+          required: false
+          schema:
+            type: boolean
+        - name: sortBy
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [createdAt, dueDate, totalCents, invoiceNumber, vendorName, status]
+        - name: sortDir
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [asc, desc]
+        - name: page
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - name: pageSize
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+      responses:
+        "200":
+          description: Paginated invoice list, pagination metadata, and KPI summary
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, pagination, summary]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/InvoiceListItem"
+                  pagination:
+                    $ref: "#/components/schemas/PaginationMeta"
+                  summary:
+                    $ref: "#/components/schemas/InvoiceSummary"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+
+  /api/v1/invoices/export:
+    post:
+      tags:
+        - Approvals & Payouts
+      summary: Export APPROVED invoices into an RFC-4180 CSV payment batch
+      description: Atomically transitions selected (or all) `APPROVED` invoices to `EXPORTED`, creates a `payment_batches` record, and emits `invoice.exported` webhook events.
+      operationId: exportPaymentBatch
+      security:
+        - BearerAuth: []
+          TenantHeader: []
+      parameters:
+        - $ref: "#/components/parameters/TenantIdHeader"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ExportInvoicesRequest"
+      responses:
+        "200":
+          description: Payment batch generated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: "#/components/schemas/PaymentBatch"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/payment-batches:
+    get:
+      tags:
+        - Approvals & Payouts
+      summary: List exported ERP payment batches
+      description: Returns historical CSV payment batch exports for the active tenant.
+      operationId: listPaymentBatches
+      security:
+        - BearerAuth: []
+          TenantHeader: []
+      parameters:
+        - $ref: "#/components/parameters/TenantIdHeader"
+      responses:
+        "200":
+          description: Payment batch history
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/PaymentBatch"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+
+  /api/v1/invoices/{id}:
+    get:
+      tags:
+        - Invoices & Attachments
+      summary: Get full invoice reconciliation, aging, attachment metadata, and approval details
+      description: Returns invoice header, aging status, attachment metadata, PO, line items, match summary, approval chain, and audit trail.
+      operationId: getInvoice
+      security:
+        - BearerAuth: []
+          TenantHeader: []
+      parameters:
+        - $ref: "#/components/parameters/TenantIdHeader"
+        - $ref: "#/components/parameters/ResourceIdPath"
+      responses:
+        "200":
+          description: Detailed invoice record
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: "#/components/schemas/InvoiceDetail"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
+  /api/v1/invoices/{id}/attachment:
+    post:
+      tags:
+        - Invoices & Attachments
+      summary: Upload or replace an invoice PDF/PNG/JPEG attachment
+      description: Validates MIME type, magic bytes (`%PDF-`, PNG, or JPEG), and 5 MB ceiling before storing in `invoice_attachments`.
+      operationId: uploadInvoiceAttachment
+      security:
+        - BearerAuth: []
+          TenantHeader: []
+      parameters:
+        - $ref: "#/components/parameters/TenantIdHeader"
+        - $ref: "#/components/parameters/ResourceIdPath"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AttachmentUploadRequest"
+      responses:
+        "200":
+          description: Attachment saved
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: "#/components/schemas/AttachmentMeta"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
+    get:
+      tags:
+        - Invoices & Attachments
+      summary: Download binary invoice PDF/PNG/JPEG attachment
+      description: Streams raw binary document bytes with `Content-Type` and `Content-Disposition` headers for side-by-side preview.
+      operationId: downloadInvoiceAttachment
+      security:
+        - BearerAuth: []
+          TenantHeader: []
+      parameters:
+        - $ref: "#/components/parameters/TenantIdHeader"
+        - $ref: "#/components/parameters/ResourceIdPath"
+      responses:
+        "200":
+          description: Binary invoice document
+          content:
+            application/pdf:
+              schema:
+                type: string
+                format: binary
+            image/png:
+              schema:
+                type: string
+                format: binary
+            image/jpeg:
+              schema:
+                type: string
+                format: binary
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
+  /api/v1/invoices/{id}/rematch:
+    post:
+      tags:
+        - Invoices & Attachments
+      summary: Re-run 3-way reconciliation on a DISCREPANCY_HOLD invoice
+      description: Re-evaluates PO + updated Goods Receipts + cumulative invoiced quantities; promotes `DISCREPANCY_HOLD` to `PENDING_APPROVAL` and generates approval steps if clean.
+      operationId: rematchInvoice
+      security:
+        - BearerAuth: []
+          TenantHeader: []
+      parameters:
+        - $ref: "#/components/parameters/TenantIdHeader"
+        - $ref: "#/components/parameters/ResourceIdPath"
+      responses:
+        "200":
+          description: Invoice re-evaluated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: "#/components/schemas/InvoiceDetail"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/invoices/{id}/approve:
+    post:
+      tags:
+        - Approvals & Payouts
+      summary: Approve current pending approval step
+      description: Advances the active approval step when the caller holds `currentApprovalLevel` and satisfies Segregation of Duties.
+      operationId: approveInvoice
+      security:
+        - BearerAuth: []
+          TenantHeader: []
+      parameters:
+        - $ref: "#/components/parameters/TenantIdHeader"
+        - $ref: "#/components/parameters/ResourceIdPath"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ApproveInvoiceRequest"
+      responses:
+        "200":
+          description: Approval step recorded and invoice updated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: "#/components/schemas/InvoiceDetail"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/invoices/{id}/reject:
+    post:
+      tags:
+        - Approvals & Payouts
+      summary: Reject an invoice
+      description: Transitions an invoice in `PENDING_APPROVAL`, `DISCREPANCY_HOLD`, or `ESCALATED` to terminal `REJECTED`.
+      operationId: rejectInvoice
+      security:
+        - BearerAuth: []
+          TenantHeader: []
+      parameters:
+        - $ref: "#/components/parameters/TenantIdHeader"
+        - $ref: "#/components/parameters/ResourceIdPath"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RejectInvoiceRequest"
+      responses:
+        "200":
+          description: Invoice rejected
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: "#/components/schemas/InvoiceDetail"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/invoices/{id}/escalate:
+    post:
+      tags:
+        - Approvals & Payouts
+      summary: Escalate an invoice or discrepancy hold to senior approvers
+      description: Transitions an invoice from `PENDING_APPROVAL` or `DISCREPANCY_HOLD` to `ESCALATED` and creates senior approval steps.
+      operationId: escalateInvoice
+      security:
+        - BearerAuth: []
+          TenantHeader: []
+      parameters:
+        - $ref: "#/components/parameters/TenantIdHeader"
+        - $ref: "#/components/parameters/ResourceIdPath"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EscalateInvoiceRequest"
+      responses:
+        "200":
+          description: Invoice escalated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: "#/components/schemas/InvoiceDetail"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/invoices/{id}/mark-paid:
+    post:
+      tags:
+        - Approvals & Payouts
+      summary: Settle an EXPORTED invoice as PAID
+      description: Transitions an `EXPORTED` invoice to terminal `PAID` (`FINANCE_L2` or `CFO`), recording `paymentReference` and `paidAt`.
+      operationId: markInvoicePaid
+      security:
+        - BearerAuth: []
+          TenantHeader: []
+      parameters:
+        - $ref: "#/components/parameters/TenantIdHeader"
+        - $ref: "#/components/parameters/ResourceIdPath"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MarkPaidRequest"
+      responses:
+        "200":
+          description: Invoice settled as PAID
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: "#/components/schemas/InvoiceDetail"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+
+  /api/v1/invoices/{id}/audit-logs:
+    get:
+      tags:
+        - Audit Trail
+      summary: Get immutable audit trail for an invoice
+      description: Returns chronological append-only `audit_logs` records for the specified tenant-scoped invoice.
+      operationId: getInvoiceAuditLogs
+      security:
+        - BearerAuth: []
+          TenantHeader: []
+      parameters:
+        - $ref: "#/components/parameters/TenantIdHeader"
+        - $ref: "#/components/parameters/ResourceIdPath"
+      responses:
+        "200":
+          description: Chronological audit log entries
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/AuditLog"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
+  /api/v1/audit-logs:
+    get:
+      tags:
+        - Audit Trail
+      summary: Query tenant-wide audit explorer (JSON or CSV)
+      description: Filters tenant `audit_logs` by `entityType`, `action`, or `actorRole` and returns JSON or downloadable RFC-4180 CSV.
+      operationId: listAuditLogs
+      security:
+        - BearerAuth: []
+          TenantHeader: []
+      parameters:
+        - $ref: "#/components/parameters/TenantIdHeader"
+        - name: entityType
+          in: query
+          required: false
+          schema:
+            $ref: "#/components/schemas/AuditEntityType"
+        - name: action
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: actorRole
+          in: query
+          required: false
+          schema:
+            $ref: "#/components/schemas/Role"
+        - name: format
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [json, csv]
+            default: json
+      responses:
+        "200":
+          description: Audit log results in JSON or CSV format
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/AuditLog"
+            text/csv:
+              schema:
+                type: string
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+
+  /api/v1/webhooks:
+    get:
+      tags:
+        - Admin & Policies
+      summary: List outbound webhook subscriptions
+      description: Returns configured HTTPS webhook endpoints and subscribed domain events for the active tenant.
+      operationId: listWebhooks
+      security:
+        - BearerAuth: []
+          TenantHeader: []
+      parameters:
+        - $ref: "#/components/parameters/TenantIdHeader"
+      responses:
+        "200":
+          description: Tenant webhook subscriptions
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Webhook"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+
+    post:
+      tags:
+        - Admin & Policies
+      summary: Register an outbound HMAC-signed webhook (TENANT_ADMIN only)
+      description: Creates an active webhook subscription signed with `X-Webhook-Signature` HMAC-SHA256 headers.
+      operationId: createWebhook
+      security:
+        - BearerAuth: []
+          TenantHeader: []
+      parameters:
+        - $ref: "#/components/parameters/TenantIdHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateWebhookRequest"
+      responses:
+        "201":
+          description: Webhook created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    $ref: "#/components/schemas/Webhook"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+
+  /api/v1/webhooks/{id}:
+    delete:
+      tags:
+        - Admin & Policies
+      summary: Delete an outbound webhook subscription (TENANT_ADMIN only)
+      description: Removes a webhook subscription from the active tenant.
+      operationId: deleteWebhook
+      security:
+        - BearerAuth: []
+          TenantHeader: []
+      parameters:
+        - $ref: "#/components/parameters/TenantIdHeader"
+        - $ref: "#/components/parameters/ResourceIdPath"
+      responses:
+        "204":
+          description: Webhook deleted
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+
+  /api/v1/webhooks/deliveries:
+    get:
+      tags:
+        - Admin & Policies
+      summary: List recent webhook delivery attempts
+      description: Returns delivery statuses, HTTP status codes, and error diagnostics for outbound webhook dispatches.
+      operationId: listWebhookDeliveries
+      security:
+        - BearerAuth: []
+          TenantHeader: []
+      parameters:
+        - $ref: "#/components/parameters/TenantIdHeader"
+      responses:
+        "200":
+          description: Webhook delivery log
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/WebhookDelivery"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/ForbiddenError"
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: HS256 JWT issued by /api/v1/auth/login or /api/v1/auth/mock-token.
+    TenantHeader:
+      type: apiKey
+      in: header
+      name: X-Tenant-ID
+      description: Active tenant UUID matching the JWT tenantId claim.
+
+  parameters:
+    TenantIdHeader:
+      name: X-Tenant-ID
+      in: header
+      required: true
+      description: Tenant UUID scope (`11111111-1111-4111-8111-111111111111` for Acme, `22222222-2222-4222-8222-222222222222` for Globex)
+      schema:
+        type: string
+        format: uuid
+      example: "11111111-1111-4111-8111-111111111111"
+    IdempotencyKeyHeader:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Client-supplied idempotency token (8-128 characters) protecting invoice submission against network retries.
+      schema:
+        type: string
+        minLength: 8
+        maxLength: 128
+      example: "a8f5f167-f44f-4964-a99c-7d8a32b5e101"
+    ResourceIdPath:
+      name: id
+      in: path
+      required: true
+      description: UUID of the target resource
+      schema:
+        type: string
+        format: uuid
+      example: "11111111-aaaa-4111-8111-000000000001"
+
+  responses:
+    ValidationError:
+      description: Request payload, query, or header failed schema validation
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+          example:
+            error:
+              code: VALIDATION_ERROR
+              message: Request validation failed
+    UnauthorizedError:
+      description: Missing, invalid, or expired credentials or Bearer JWT
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+          example:
+            error:
+              code: UNAUTHORIZED
+              message: Invalid email or password
+    ForbiddenError:
+      description: Tenant mismatch, missing role permission, or Segregation of Duties violation
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+          example:
+            error:
+              code: FORBIDDEN_SOD
+              message: Segregation of Duties prohibits submitters from approving invoices
+    NotFoundError:
+      description: Resource does not exist within the active tenant RLS scope
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+          example:
+            error:
+              code: NOT_FOUND
+              message: Resource not found
+    ConflictError:
+      description: Illegal state transition, duplicate key, blocked vendor, or idempotency payload mismatch
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+          example:
+            error:
+              code: ILLEGAL_STATE_TRANSITION
+              message: Cannot approve an invoice in DISCREPANCY_HOLD status; rematch, escalate, or reject first
+
+  schemas:
+    Role:
+      type: string
+      enum: [TENANT_ADMIN, SUBMITTER, WAREHOUSE, FINANCE_L1, FINANCE_L2, CFO]
+
+    ApprovalLevel:
+      type: string
+      enum: [FINANCE_L1, FINANCE_L2, CFO]
+
+    InvoiceStatus:
+      type: string
+      enum: [SUBMITTED, PENDING_APPROVAL, DISCREPANCY_HOLD, ESCALATED, APPROVED, EXPORTED, PAID, REJECTED]
+
+    MatchStatus:
+      type: string
+      enum: [MATCHED, VARIANCE_DETECTED]
+
+    AgingBucket:
+      type: string
+      enum: [OVERDUE, DUE_SOON, ON_TRACK, SETTLED]
+
+    ApprovalStepStatus:
+      type: string
+      enum: [PENDING, APPROVED, REJECTED, SKIPPED]
+
+    PurchaseOrderStatus:
+      type: string
+      enum: [OPEN, PARTIALLY_RECEIVED, RECEIVED, CLOSED]
+
+    VendorStatus:
+      type: string
+      enum: [ACTIVE, BLOCKED]
+
+    AuditEntityType:
+      type: string
+      enum: [INVOICE, APPROVAL_STEP, POLICY, USER, VENDOR, PURCHASE_ORDER, GOODS_RECEIPT, PAYMENT_BATCH, WEBHOOK]
+
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+            details:
+              description: Optional structured diagnostic context
+
+    HealthResponse:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ok]
+        database:
+          type: string
+          enum: [ok, error]
+        timestamp:
+          type: string
+          format: date-time
+
+    Tenant:
+      type: object
+      required: [id, slug, name]
+      properties:
+        id:
+          type: string
+          format: uuid
+        slug:
+          type: string
+        name:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+
+    CreateTenantRequest:
+      type: object
+      required: [slug, name, adminEmail, adminName, adminPassword]
+      properties:
+        slug:
+          type: string
+          pattern: "^[a-z0-9-]+$"
+        name:
+          type: string
+          minLength: 2
+        adminEmail:
+          type: string
+          format: email
+        adminName:
+          type: string
+          minLength: 2
+        adminPassword:
+          type: string
+          minLength: 8
+
+    ProvisionedTenantResponse:
+      type: object
+      required: [tenant, adminUser]
+      properties:
+        tenant:
+          $ref: "#/components/schemas/Tenant"
+        adminUser:
+          $ref: "#/components/schemas/User"
+
+    LoginRequest:
+      type: object
+      required: [tenantId, email, password]
+      properties:
+        tenantId:
+          type: string
+          format: uuid
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          minLength: 1
+
+    MockTokenRequest:
+      type: object
+      required: [tenantId, role]
+      properties:
+        tenantId:
+          type: string
+          format: uuid
+        role:
+          $ref: "#/components/schemas/Role"
+        email:
+          type: string
+          format: email
+        name:
+          type: string
+          minLength: 1
+
+    AuthUser:
+      type: object
+      required: [sub, email, name, role, tenantId]
+      properties:
+        sub:
+          type: string
+        email:
+          type: string
+          format: email
+        name:
+          type: string
+        role:
+          $ref: "#/components/schemas/Role"
+        tenantId:
+          type: string
+          format: uuid
+
+    AuthTokenResponse:
+      type: object
+      required: [token, user, expiresIn]
+      properties:
+        token:
+          type: string
+        user:
+          $ref: "#/components/schemas/AuthUser"
+        expiresIn:
+          type: string
+
+    User:
+      type: object
+      required: [id, tenantId, email, name, role, isActive, createdAt, updatedAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        tenantId:
+          type: string
+          format: uuid
+        email:
+          type: string
+          format: email
+        name:
+          type: string
+        role:
+          $ref: "#/components/schemas/Role"
+        isActive:
+          type: boolean
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    CreateUserRequest:
+      type: object
+      required: [email, name, role, password]
+      properties:
+        email:
+          type: string
+          format: email
+        name:
+          type: string
+          minLength: 2
+        role:
+          $ref: "#/components/schemas/Role"
+        password:
+          type: string
+          minLength: 8
+
+    UpdateUserRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 2
+        role:
+          $ref: "#/components/schemas/Role"
+        isActive:
+          type: boolean
+
+    Vendor:
+      type: object
+      required: [id, tenantId, vendorCode, name, taxId, paymentTermsDays, bankAccountLast4, status, createdAt, updatedAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        tenantId:
+          type: string
+          format: uuid
+        vendorCode:
+          type: string
+        name:
+          type: string
+        taxId:
+          type: string
+        paymentTermsDays:
+          type: integer
+          minimum: 0
+        bankAccountLast4:
+          type: string
+          minLength: 4
+          maxLength: 4
+        status:
+          $ref: "#/components/schemas/VendorStatus"
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    CreateVendorRequest:
+      type: object
+      required: [vendorCode, name, taxId, paymentTermsDays, bankAccountLast4]
+      properties:
+        vendorCode:
+          type: string
+          minLength: 2
+        name:
+          type: string
+          minLength: 2
+        taxId:
+          type: string
+          minLength: 4
+        paymentTermsDays:
+          type: integer
+          minimum: 0
+          maximum: 180
+        bankAccountLast4:
+          type: string
+          pattern: "^[0-9]{4}$"
+
+    UpdateVendorRequest:
+      type: object
+      properties:
+        name:
+          type: string
+        taxId:
+          type: string
+        paymentTermsDays:
+          type: integer
+          minimum: 0
+          maximum: 180
+        bankAccountLast4:
+          type: string
+          pattern: "^[0-9]{4}$"
+        status:
+          $ref: "#/components/schemas/VendorStatus"
+
+    TenantPolicy:
+      type: object
+      required: [tenantId, priceToleranceBps, qtyToleranceBps, amountToleranceCents, l1MaxCents, l2MaxCents]
+      properties:
+        tenantId:
+          type: string
+          format: uuid
+        priceToleranceBps:
+          type: integer
+          minimum: 0
+        qtyToleranceBps:
+          type: integer
+          minimum: 0
+        amountToleranceCents:
+          type: integer
+          minimum: 0
+        l1MaxCents:
+          type: integer
+          minimum: 1
+        l2MaxCents:
+          type: integer
+          minimum: 2
+        updatedAt:
+          type: string
+          format: date-time
+
+    UpdatePolicyRequest:
+      type: object
+      required: [priceToleranceBps, qtyToleranceBps, amountToleranceCents, l1MaxCents, l2MaxCents]
+      properties:
+        priceToleranceBps:
+          type: integer
+          minimum: 0
+          maximum: 5000
+        qtyToleranceBps:
+          type: integer
+          minimum: 0
+          maximum: 5000
+        amountToleranceCents:
+          type: integer
+          minimum: 0
+        l1MaxCents:
+          type: integer
+          minimum: 1
+        l2MaxCents:
+          type: integer
+          minimum: 2
+
+    PurchaseOrderLine:
+      type: object
+      required: [id, sku, description, orderedQty, unitPriceCents, receivedQty]
+      properties:
+        id:
+          type: string
+          format: uuid
+        sku:
+          type: string
+        description:
+          type: string
+        orderedQty:
+          type: integer
+          minimum: 1
+        unitPriceCents:
+          type: integer
+          minimum: 0
+        receivedQty:
+          type: integer
+          minimum: 0
+        alreadyInvoicedQty:
+          type: integer
+          minimum: 0
+        remainingInvoicableQty:
+          type: integer
+          minimum: 0
+
+    GoodsReceiptSummary:
+      type: object
+      required: [id, receiptNumber, receivedAt, receivedBy, lines]
+      properties:
+        id:
+          type: string
+          format: uuid
+        receiptNumber:
+          type: string
+        receivedAt:
+          type: string
+          format: date-time
+        receivedBy:
+          type: string
+        lines:
+          type: array
+          items:
+            type: object
+            required: [sku, receivedQty]
+            properties:
+              sku:
+                type: string
+              receivedQty:
+                type: integer
+                minimum: 0
+
+    PurchaseOrder:
+      type: object
+      required: [id, poNumber, vendorName, currency, totalCents, status, lines]
+      properties:
+        id:
+          type: string
+          format: uuid
+        vendorId:
+          type: ["string", "null"]
+          format: uuid
+        poNumber:
+          type: string
+        vendorName:
+          type: string
+        currency:
+          type: string
+          minLength: 3
+          maxLength: 3
+        totalCents:
+          type: integer
+          minimum: 0
+        status:
+          $ref: "#/components/schemas/PurchaseOrderStatus"
+        createdAt:
+          type: string
+          format: date-time
+        lines:
+          type: array
+          items:
+            $ref: "#/components/schemas/PurchaseOrderLine"
+
+    PurchaseOrderDetail:
+      allOf:
+        - $ref: "#/components/schemas/PurchaseOrder"
+        - type: object
+          properties:
+            goodsReceipts:
+              type: array
+              items:
+                $ref: "#/components/schemas/GoodsReceiptSummary"
+
+    CreatePurchaseOrderRequest:
+      type: object
+      required: [poNumber, vendorId, lines]
+      properties:
+        poNumber:
+          type: string
+          minLength: 3
+        vendorId:
+          type: string
+          format: uuid
+        currency:
+          type: string
+          minLength: 3
+          maxLength: 3
+          default: USD
+        lines:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [sku, description, orderedQty, unitPriceCents]
+            properties:
+              sku:
+                type: string
+              description:
+                type: string
+              orderedQty:
+                type: integer
+                minimum: 1
+              unitPriceCents:
+                type: integer
+                minimum: 0
+
+    CreateGoodsReceiptRequest:
+      type: object
+      required: [receiptNumber, lines]
+      properties:
+        receiptNumber:
+          type: string
+          minLength: 3
+        lines:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [sku, receivedQty]
+            properties:
+              sku:
+                type: string
+              receivedQty:
+                type: integer
+                minimum: 1
+
+    AttachmentUploadRequest:
+      type: object
+      required: [fileName, mimeType, contentBase64]
+      properties:
+        fileName:
+          type: string
+          minLength: 1
+          maxLength: 255
+        mimeType:
+          type: string
+          enum: [application/pdf, image/png, image/jpeg]
+        contentBase64:
+          type: string
+          description: Base64-encoded binary content (max 5 MB decoded)
+
+    AttachmentMeta:
+      type: object
+      required: [id, fileName, mimeType, sizeBytes, createdAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        fileName:
+          type: string
+        mimeType:
+          type: string
+          enum: [application/pdf, image/png, image/jpeg]
+        sizeBytes:
+          type: integer
+        createdAt:
+          type: string
+          format: date-time
+
+    CreateInvoiceLineRequest:
+      type: object
+      required: [sku, invoicedQty, unitPriceCents]
+      properties:
+        sku:
+          type: string
+          minLength: 1
+        description:
+          type: string
+        invoicedQty:
+          type: integer
+          minimum: 1
+        unitPriceCents:
+          type: integer
+          minimum: 0
+
+    CreateInvoiceRequest:
+      type: object
+      required: [purchaseOrderId, invoiceNumber, vendorName, currency, lines]
+      properties:
+        purchaseOrderId:
+          type: string
+          format: uuid
+        invoiceNumber:
+          type: string
+          minLength: 3
+          maxLength: 64
+        vendorName:
+          type: string
+          minLength: 1
+        currency:
+          type: string
+          minLength: 3
+          maxLength: 3
+        invoiceDate:
+          type: string
+          format: date
+        dueDate:
+          type: string
+          format: date
+        lines:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/CreateInvoiceLineRequest"
+        attachment:
+          $ref: "#/components/schemas/AttachmentUploadRequest"
+
+    MatchDiscrepancy:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          enum:
+            - CURRENCY_MISMATCH
+            - VENDOR_MISMATCH
+            - MISSING_GOODS_RECEIPT
+            - UNKNOWN_SKU
+            - QUANTITY_VARIANCE
+            - UNIT_PRICE_VARIANCE
+            - TOTAL_AMOUNT_VARIANCE
+            - OVER_INVOICED_CUMULATIVE
+            - DUPLICATE_SUSPECTED
+        sku:
+          type: ["string", "null"]
+        message:
+          type: string
+        expected:
+          type: ["string", "number", "null"]
+        actual:
+          type: ["string", "number", "null"]
+
+    LineMatchResult:
+      type: object
+      required: [sku, orderedQty, receivedQty, alreadyInvoicedQty, remainingInvoicableQty, invoicedQty, matched]
+      properties:
+        sku:
+          type: string
+        orderedQty:
+          type: integer
+        receivedQty:
+          type: integer
+        alreadyInvoicedQty:
+          type: integer
+        remainingInvoicableQty:
+          type: integer
+        invoicedQty:
+          type: integer
+        matched:
+          type: boolean
+
+    MatchSummary:
+      type: object
+      required: [matched, discrepancies]
+      properties:
+        matched:
+          type: boolean
+        checkedAt:
+          type: string
+          format: date-time
+        poTotalCents:
+          type: integer
+        invoiceTotalCents:
+          type: integer
+        lineResults:
+          type: array
+          items:
+            $ref: "#/components/schemas/LineMatchResult"
+        discrepancies:
+          type: array
+          items:
+            $ref: "#/components/schemas/MatchDiscrepancy"
+
+    InvoiceAging:
+      type: object
+      required: [dueDate, daysUntilDue, agingBucket]
+      properties:
+        dueDate:
+          type: string
+          format: date
+        daysUntilDue:
+          type: integer
+        agingBucket:
+          $ref: "#/components/schemas/AgingBucket"
+
+    InvoiceLine:
+      type: object
+      required: [id, sku, description, invoicedQty, unitPriceCents, lineTotalCents]
+      properties:
+        id:
+          type: string
+          format: uuid
+        sku:
+          type: string
+        description:
+          type: string
+        invoicedQty:
+          type: integer
+        unitPriceCents:
+          type: integer
+        lineTotalCents:
+          type: integer
+
+    ApprovalStep:
+      type: object
+      required: [id, stepOrder, requiredRole, status, actedBy, comment, actedAt, createdAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        stepOrder:
+          type: integer
+          minimum: 1
+        requiredRole:
+          $ref: "#/components/schemas/ApprovalLevel"
+        status:
+          $ref: "#/components/schemas/ApprovalStepStatus"
+        actedBy:
+          type: ["string", "null"]
+        comment:
+          type: ["string", "null"]
+        actedAt:
+          type: ["string", "null"]
+          format: date-time
+        createdAt:
+          type: string
+          format: date-time
+
+    AuditLog:
+      type: object
+      required: [id, entityType, entityId, action, fromStatus, toStatus, actorId, actorRole, metadata, createdAt]
+      properties:
+        id:
+          type: integer
+        entityType:
+          $ref: "#/components/schemas/AuditEntityType"
+        entityId:
+          type: string
+          format: uuid
+        action:
+          type: string
+        fromStatus:
+          type: ["string", "null"]
+        toStatus:
+          type: ["string", "null"]
+        actorId:
+          type: string
+        actorRole:
+          type: string
+        metadata:
+          type: object
+          additionalProperties: true
+        createdAt:
+          type: string
+          format: date-time
+
+    InvoiceListItem:
+      type: object
+      required:
+        - id
+        - purchaseOrderId
+        - invoiceNumber
+        - vendorName
+        - currency
+        - totalCents
+        - status
+        - matchStatus
+        - matchSummary
+        - currentApprovalLevel
+        - submittedBy
+        - rejectionReason
+        - invoiceDate
+        - dueDate
+        - createdAt
+        - updatedAt
+      properties:
+        id:
+          type: string
+          format: uuid
+        purchaseOrderId:
+          type: string
+          format: uuid
+        vendorId:
+          type: ["string", "null"]
+          format: uuid
+        poNumber:
+          type: string
+        invoiceNumber:
+          type: string
+        vendorName:
+          type: string
+        currency:
+          type: string
+        totalCents:
+          type: integer
+        status:
+          $ref: "#/components/schemas/InvoiceStatus"
+        matchStatus:
+          $ref: "#/components/schemas/MatchStatus"
+        matchSummary:
+          $ref: "#/components/schemas/MatchSummary"
+        currentApprovalLevel:
+          oneOf:
+            - $ref: "#/components/schemas/ApprovalLevel"
+            - type: "null"
+        submittedBy:
+          type: string
+        rejectionReason:
+          type: ["string", "null"]
+        invoiceDate:
+          type: string
+          format: date
+        dueDate:
+          type: string
+          format: date
+        aging:
+          $ref: "#/components/schemas/InvoiceAging"
+        paymentBatchId:
+          type: ["string", "null"]
+          format: uuid
+        paymentReference:
+          type: ["string", "null"]
+        paidAt:
+          type: ["string", "null"]
+          format: date-time
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        approvalSteps:
+          type: array
+          items:
+            $ref: "#/components/schemas/ApprovalStep"
+
+    PaginationMeta:
+      type: object
+      required: [page, pageSize, totalItems, totalPages]
+      properties:
+        page:
+          type: integer
+        pageSize:
+          type: integer
+        totalItems:
+          type: integer
+        totalPages:
+          type: integer
+
+    InvoiceSummary:
+      type: object
+      required:
+        - totalCount
+        - pendingApprovalCount
+        - discrepancyHoldCount
+        - escalatedCount
+        - approvedCount
+        - exportedCount
+        - paidCount
+        - rejectedCount
+        - approvedTotalCents
+        - overdueCount
+        - actionRequiredForRoleCount
+      properties:
+        totalCount:
+          type: integer
+        pendingApprovalCount:
+          type: integer
+        discrepancyHoldCount:
+          type: integer
+        escalatedCount:
+          type: integer
+        approvedCount:
+          type: integer
+        exportedCount:
+          type: integer
+        paidCount:
+          type: integer
+        rejectedCount:
+          type: integer
+        approvedTotalCents:
+          type: integer
+        overdueCount:
+          type: integer
+        actionRequiredForRoleCount:
+          type: integer
+
+    InvoiceDetail:
+      type: object
+      required:
+        - id
+        - purchaseOrderId
+        - invoiceNumber
+        - vendorName
+        - currency
+        - totalCents
+        - status
+        - matchStatus
+        - matchSummary
+        - currentApprovalLevel
+        - submittedBy
+        - rejectionReason
+        - invoiceDate
+        - dueDate
+        - aging
+        - attachmentMeta
+        - createdAt
+        - updatedAt
+        - purchaseOrder
+        - lines
+        - approvalSteps
+        - auditLogs
+      properties:
+        id:
+          type: string
+          format: uuid
+        purchaseOrderId:
+          type: string
+          format: uuid
+        vendorId:
+          type: ["string", "null"]
+          format: uuid
+        invoiceNumber:
+          type: string
+        vendorName:
+          type: string
+        currency:
+          type: string
+        totalCents:
+          type: integer
+        status:
+          $ref: "#/components/schemas/InvoiceStatus"
+        matchStatus:
+          $ref: "#/components/schemas/MatchStatus"
+        matchSummary:
+          $ref: "#/components/schemas/MatchSummary"
+        currentApprovalLevel:
+          oneOf:
+            - $ref: "#/components/schemas/ApprovalLevel"
+            - type: "null"
+        submittedBy:
+          type: string
+        rejectionReason:
+          type: ["string", "null"]
+        invoiceDate:
+          type: string
+          format: date
+        dueDate:
+          type: string
+          format: date
+        aging:
+          $ref: "#/components/schemas/InvoiceAging"
+        attachmentMeta:
+          oneOf:
+            - $ref: "#/components/schemas/AttachmentMeta"
+            - type: "null"
+        paymentBatchId:
+          type: ["string", "null"]
+          format: uuid
+        paymentReference:
+          type: ["string", "null"]
+        paidAt:
+          type: ["string", "null"]
+          format: date-time
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        purchaseOrder:
+          type: object
+          required: [id, poNumber, vendorName, totalCents]
+          properties:
+            id:
+              type: string
+              format: uuid
+            poNumber:
+              type: string
+            vendorName:
+              type: string
+            totalCents:
+              type: integer
+            lines:
+              type: array
+              items:
+                $ref: "#/components/schemas/PurchaseOrderLine"
+        lines:
+          type: array
+          items:
+            $ref: "#/components/schemas/InvoiceLine"
+        approvalSteps:
+          type: array
+          items:
+            $ref: "#/components/schemas/ApprovalStep"
+        auditLogs:
+          type: array
+          items:
+            $ref: "#/components/schemas/AuditLog"
+
+    ApproveInvoiceRequest:
+      type: object
+      properties:
+        comment:
+          type: string
+          maxLength: 500
+
+    RejectInvoiceRequest:
+      type: object
+      required: [reason]
+      properties:
+        reason:
+          type: string
+          minLength: 5
+          maxLength: 500
+
+    EscalateInvoiceRequest:
+      type: object
+      required: [reason]
+      properties:
+        reason:
+          type: string
+          minLength: 5
+          maxLength: 500
+
+    ExportInvoicesRequest:
+      type: object
+      properties:
+        invoiceIds:
+          type: array
+          items:
+            type: string
+            format: uuid
+
+    PaymentBatch:
+      type: object
+      required: [id, batchNumber, invoiceCount, totalCents, csvContent, exportedBy, createdAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        batchNumber:
+          type: string
+        invoiceCount:
+          type: integer
+        totalCents:
+          type: integer
+        csvContent:
+          type: string
+        exportedBy:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+
+    MarkPaidRequest:
+      type: object
+      required: [paymentReference]
+      properties:
+        paymentReference:
+          type: string
+          minLength: 3
+          maxLength: 100
+        paidAt:
+          type: string
+          format: date-time
+
+    Webhook:
+      type: object
+      required: [id, tenantId, url, events, isActive, createdAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        tenantId:
+          type: string
+          format: uuid
+        url:
+          type: string
+          format: uri
+        events:
+          type: array
+          items:
+            type: string
+        isActive:
+          type: boolean
+        createdAt:
+          type: string
+          format: date-time
+
+    CreateWebhookRequest:
+      type: object
+      required: [url, secret, events]
+      properties:
+        url:
+          type: string
+          format: uri
+        secret:
+          type: string
+          minLength: 8
+        events:
+          type: array
+          minItems: 1
+          items:
+            type: string
+
+    WebhookDelivery:
+      type: object
+      required: [id, webhookId, eventType, payload, status, responseStatus, errorMessage, attemptedAt]
+      properties:
+        id:
+          type: integer
+        webhookId:
+          type: string
+          format: uuid
+        eventType:
+          type: string
+        payload:
+          type: object
+          additionalProperties: true
+        status:
+          type: string
+          enum: [DELIVERED, FAILED]
+        responseStatus:
+          type: ["integer", "null"]
+        errorMessage:
+          type: ["string", "null"]
+        attemptedAt:
+          type: string
+          format: date-time
