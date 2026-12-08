@@ -1,0 +1,32 @@
+name: Feature request
+description: Propose an enhancement aligned with the B2B AP control plane scope (PRD v2.0 / v3.0).
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before proposing a feature, check `./docs/01-product-business/prd.md` to confirm whether the capability fits PRD v3.0 operational scale or sits on the out-of-scope Tier 3 list.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Operational problem to solve
+      description: Which persona (`TENANT_ADMIN`, `SUBMITTER`, `WAREHOUSE`, `FINANCE_L1`, `FINANCE_L2`, `CFO`) faces this problem, and what control or workflow gap exists?
+      placeholder: Finance L2 approvers need out-of-office delegation during quarter-end close without breaking SoD...
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the expected domain rules, API endpoints, audit trail events, and UI workflow.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria (Given / When / Then)
+      description: Outline verifiable conditions for unit and integration tests.
+      render: gherkin
+    validations:
+      required: false

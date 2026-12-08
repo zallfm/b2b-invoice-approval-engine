@@ -1,0 +1,55 @@
+name: Bug report
+description: Report a defect in matching logic, state transitions, RLS isolation, API endpoints, or the workbench UI.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Describe the issue clearly with exact endpoints, roles, or UI steps so maintainers can reproduce it deterministically.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Concise description of the observed behavior versus the expected behavior.
+      placeholder: Submitting an invoice with a partial GRN returns 500 instead of DISCREPANCY_HOLD...
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Exact API requests, curl commands, or UI clicks (including tenant slug and actor role).
+      placeholder: |
+        1. Sign in as submitter@acme-mfg.com
+        2. Open PO-2026-1004
+        3. Submit invoice with...
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected layer
+      options:
+        - Domain (matching, routing, state machine, aging)
+        - Application (use cases, ports)
+        - Infrastructure (PostgreSQL, RLS, migrations, webhooks, crypto)
+        - HTTP API / OpenAPI
+        - Frontend Workbench UI
+        - Docker / Build / CI
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error payload, test output, or browser console logs
+      description: "Paste any HTTP error JSON ({ error: { code, message } }) or Vitest output. Redact secrets before posting."
+      render: shell
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Node.js version, Docker Compose version, OS, and browser (if UI issue).
+      placeholder: Node v22.11.0, Docker Desktop 4.35, macOS 15
+    validations:
+      required: false
