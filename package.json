@@ -1,0 +1,72 @@
+{
+  "name": "b2b-invoice-approval-engine",
+  "version": "2.0.0",
+  "description": "Clean Architecture multi-tenant B2B invoice 3-way matching, cumulative anti-double-billing, and multi-level approval engine",
+  "author": "zallfm <16577717+zallfm@users.noreply.github.com>",
+  "license": "MIT",
+  "homepage": "https://github.com/zallfm/b2b-invoice-approval-engine#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zallfm/b2b-invoice-approval-engine.git"
+  },
+  "bugs": {
+    "url": "https://github.com/zallfm/b2b-invoice-approval-engine/issues"
+  },
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "keywords": [
+    "b2b",
+    "accounts-payable",
+    "invoice-reconciliation",
+    "3-way-matching",
+    "approval-workflow",
+    "multi-tenant",
+    "postgresql-rls",
+    "clean-architecture",
+    "fastify",
+    "react",
+    "typescript"
+  ],
+  "scripts": {
+    "dev:api": "tsx watch src/server.ts",
+    "dev:web": "vite",
+    "build:api": "tsc -p tsconfig.json",
+    "build:web": "vite build",
+    "build": "npm run build:api && npm run build:web",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.web.json --noEmit",
+    "db:migrate": "tsx src/infrastructure/persistence/migrate.ts",
+    "db:seed": "tsx src/infrastructure/persistence/seed.ts",
+    "start": "node dist/infrastructure/persistence/migrate.js && node dist/infrastructure/persistence/seed.js && node dist/server.js",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@fastify/cors": "^10.0.1",
+    "@fastify/static": "^8.0.0",
+    "@fastify/swagger": "^9.0.0",
+    "@fastify/swagger-ui": "^5.0.0",
+    "drizzle-orm": "^0.39.0",
+    "fastify": "^5.0.0",
+    "pg": "^8.13.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "yaml": "^2.7.0",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.0.0",
+    "@types/node": "^22.0.0",
+    "@types/pg": "^8.11.10",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "lucide-react": "^0.475.0",
+    "tailwindcss": "^4.0.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.0",
+    "vitest": "^3.0.0"
+  }
+}
